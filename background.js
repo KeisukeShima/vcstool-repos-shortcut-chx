@@ -57,16 +57,79 @@ class NavigationHandler {
    * @param {number} tabId - Tab ID
    * @param {string} url - New URL
    */
-  static async notifyTab(tabId, url) {
-    try {
-      await browserAPI.tabs.sendMessage(tabId, {
-        type: CONFIG.MESSAGE_TYPE,
-        url,
-      });
-      Logger.info(`Notified tab ${tabId} about URL change: ${url}`);
-    } catch (error) {
-      Logger.warn(`Failed to notify tab ${tabId}:`, error.message);
-    }
+  static notifyTab(tabId, url) {
+    // Fire-and-forget: don't await sendMessage. This prevents spurious
+    // warnings from bubbling up in normal cases where content scripts
+    // may not be present yet (SPA transitions, early navigation, etc.).
+    NavigationHandler.sendMessageToTab(tabId, {
+      type: CONFIG.MESSAGE_TYPE,
+      url,
+    }).then((ok) => {
+      // Only log positive confirmation when DEBUG is enabled.
+      if (ok && CONFIG.DEBUG) {
+        Logger.info(`Notified tab ${tabId} about URL change: ${url}`);
+      }
+      // Do not log failures at warn/error level to avoid console noise.
+    });
+  }
+
+  /**
+   * Robust wrapper around browserAPI.tabs.sendMessage that works across
+   * environments (Firefox `browser` promise-based API and Chrome
+   * `chrome` callback-based API). Returns a Promise that resolves to true
+   * when a receiver handled the message, or false otherwise.
+   *
+   * @param {number} tabId
+   * @param {any} message
+   * @returns {Promise<boolean>}
+   */
+  static sendMessageToTab(tabId, message) {
+    return new Promise((resolve) => {
+      try {
+        // Try calling sendMessage and capture its return value. In
+        // environments where it returns a Promise (Firefox), we'll handle
+        // that below. In Chrome, `sendMessage` returns undefined and uses
+        // the callback.
+        const maybePromise = browserAPI.tabs.sendMessage(tabId, message, (response) => {
+          // This callback path is used in Chrome. Check for runtime.lastError
+          // to detect when no receiver exists.
+          if (browserAPI.runtime && browserAPI.runtime.lastError) {
+            // Downgrade this to debug/info so it doesn't spam the console in
+            // normal operation. Developers can enable CONFIG.DEBUG for details.
+            if (CONFIG.DEBUG) {
+              Logger.info(
+                `Failed to notify tab ${tabId}: ${browserAPI.runtime.lastError.message}`
+              );
+            }
+            return resolve(false);
+          }
+          // No runtime.lastError - assume the message was delivered.
+          resolve(true);
+        });
+
+        // If a Promise was returned (Firefox / promise polyfill), attach
+        // handlers to it.
+        if (maybePromise && typeof maybePromise.then === "function") {
+          maybePromise
+            .then(() => resolve(true))
+            .catch((err) => {
+              if (CONFIG.DEBUG) {
+                Logger.info(
+                  `Failed to notify tab ${tabId}: ${err && err.message ? err.message : err}`
+                );
+              }
+              resolve(false);
+            });
+        }
+      } catch (err) {
+        if (CONFIG.DEBUG) {
+          Logger.info(
+            `Failed to notify tab ${tabId}: ${err && err.message ? err.message : err}`
+          );
+        }
+        resolve(false);
+      }
+    });
   }
 
   /**
